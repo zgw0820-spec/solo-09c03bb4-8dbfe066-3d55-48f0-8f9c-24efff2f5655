@@ -18,6 +18,12 @@
   不会再生效；
 - 队列状态持久化到 JSON，重启后自动恢复；停机期间 main 若被外部推进，
   重启时同样会检测并重建。
+- **release 回退 API**：传入值班员看到的完整 release SHA 和队项编号，只接受
+  `merged` 且 `landed_sha` 位于该版本第一父链上的条目；按落地逆序做纯
+  plumbing 三方逆合并，整批生成一个父提交为所见 SHA 的回退提交，并用
+  `update-ref refs/heads/release <new> <seen>` CAS 推进。冲突时返回冲突文件、
+  不推进 release；release 已变化时返回新 SHA 并要求按新版重试，不自动重算。
+  计算过程不碰 `main`、原工作区或 `.git/index`。
 
 服务**单容器、单 uvicorn worker 进程**；另有一个守护线程轮询外部 main 移动
 （与所有 API 共用同一把锁，API 调用本身也会惰性同步）。
@@ -34,13 +40,15 @@ app/
   queue.py     # 队列状态机、持久化、作废/重建/采用逻辑
   main.py      # FastAPI 路由、错误码、watcher lifespan
 scripts/
-  create_sample_repo.sh   # 生成样例仓库（干净特性/冲突对/外部推进分支）
-  demo_ci.py               # 纯标准库：对真实运行服务模拟 CI 回报的完整演示
+  create_sample_repo.sh   # 生成样例仓库（干净特性/冲突对/release 回退链）
+  demo_ci.py               # 纯标准库：模拟 CI 回报的合并队列演示
+  demo_rollback.py         # 纯标准库：只撤一项 + 冲突不推进 + 旧 SHA 重试
   run_selftest.sh          # 一键自测（缺依赖时自建 .venv）
 requests/
-  merge-queue.http         # 可直接发送的 API 请求 + 模拟 CI 回报
+  merge-queue.http         # 合并队列 / CI 可调用请求
+  rollback.http            # release 回退可调用请求
 tests/
-  selftest.py              # 11 个关键流程 / 110 个断言（TestClient + 真实 git 仓库）
+  selftest.py              # 16 个关键流程 / 165 个断言（TestClient + 真实 git）
 Dockerfile
 docker-compose.yml
 entrypoint.sh              # 空目录自动播种样例仓库，然后单进程启动 uvicorn
@@ -62,10 +70,21 @@ scripts/create_sample_repo.sh ./sample-repo
 # 可选：重建样例仓库（entrypoint 发现 /data/repo 没有 .git 时也会自动播种）
 scripts/create_sample_repo.sh ./sample-repo
 
-docker compose up --build
+docker compose up --build -d
 # API:  http://127.0.0.1:8000
 # 文档: http://127.0.0.1:8000/docs
+
+# 跑合并队列 CI 演示
+docker compose exec merge-queue python /app/scripts/demo_ci.py \
+  --base-url http://127.0.0.1:8000 --repo /data/repo
+
+# 跑 release 回退演示：只撤一项、冲突不推进、旧 SHA 提示按新版重试
+docker compose exec merge-queue python /app/scripts/demo_rollback.py \
+  --base-url http://127.0.0.1:8000 --repo /data/repo
 ```
+
+也可以前台 `docker compose up --build`，然后另开终端执行上面的 `docker compose
+exec ...`。回退请求样例见 `requests/rollback.http`。
 
 Compose 只有一个 `merge-queue` 服务，显式 `--workers 1`；
 `./sample-repo` 挂载为 `/data/repo`，队列状态放在命名卷 `mq-state`。
@@ -97,6 +116,8 @@ MQ_SYNC_WORKTREE=1 \
 
 # 另一个终端
 python3 scripts/demo_ci.py --base-url http://127.0.0.1:8000
+python3 scripts/demo_rollback.py --base-url http://127.0.0.1:8000 \
+  --repo ./sample-repo
 ```
 
 一键关键流程自测（全部使用 `/tmp` 下新建的一次性真实 git 仓库，不碰当前仓库）：
@@ -118,8 +139,9 @@ scripts/run_selftest.sh
 | `GET` | `/ci/tasks?pending=true` | CI 查询当前送测对：`test_id` + `candidate_sha`（含基线、位置） |
 | `GET` | `/ci/tasks/{test_id}` | 查询单个送测 |
 | `POST` | `/ci/report` | body `{"test_id","candidate_sha","result":"success|failure","note?"}` |
+| `POST` | `/rollback` | body `{"release_sha":"<完整 SHA>","entry_ids":["E0001",2]}`；详见下节 |
 | `GET` | `/entries/{id}` | 单条目（含全部候选尝试与作废原因） |
-| `GET` | `/health` | 仓库 / main 是否就绪 |
+| `GET` | `/health` | 仓库 / main / release 是否就绪 |
 
 错误码（HTTP 状态 + `detail.code`）：
 
@@ -128,7 +150,12 @@ scripts/run_selftest.sh
 - `409 stale_candidate`：候选已作废（基线外部移动 / 队首被退回后的连锁重建）
 - `409 result_already_recorded`：同一编号先报了相反结果
 - `409 queue_full` / `duplicate_entry` / `already_merged` / `repo_not_ready`
+- `404 unknown_entry`：回退编号无法匹配队列条目
+- `409 entry_not_merged` / `entry_not_in_release`：条目未合入，或落地 SHA 不在所见版本第一父链
+- `409 rollback_conflict`：回退冲突；`detail.conflict_files` 给出冲突文件，release 不推进
+- `409 release_changed`：所见 SHA 已过期；`detail.current_release_sha` 是应重试的新版 SHA
 - `422 invalid_commit`：SHA 在仓库中无法解析
+- `422 invalid_release_sha`：release SHA 不是完整 40/64 位 SHA 或不存在
 
 相同结果的重复回报按**幂等**处理（`duplicate: true`），不会触发第二次状态迁移。
 
@@ -143,6 +170,40 @@ POST /ci/report T2 C2 ok  -> E2=passed_waiting（main 仍 M0）
 POST /ci/report T1 C1 ok  -> CAS main: M0 -> C1 成功
                              CAS main: C1 -> C2 成功（采用已测候选，无新提交/无重测）
 ```
+
+### Release 回退协议
+
+线上从 `refs/heads/release` 部署。典型请求：
+
+```http
+POST /rollback
+Content-Type: application/json
+
+{
+  "release_sha": "d4f3...完整40/64位SHA...",
+  "entry_ids": ["E0001", "E0002"]
+}
+```
+
+`entry_ids` 可混写 `"E0001"`、`"E1"`、数字 `1`；也接受 `entry_seqs`、`seqs`、
+`ids`、`entries` 等同义字段。兼容路径包括 `/rollbacks`、`/releases/rollback`、
+`/releases/{branch}/rollback`、`/api/rollback`。
+
+成功响应包含 `new_release_sha`（同时给 `new_sha` / `rollback_sha` /
+`release.new_sha` 等别名）、按实际逆序排列的 `entry_ids` / `steps` 和
+`changed_files`。
+
+实现不 checkout、不 reset、不使用原 `.git/index`。对于落地合并 `M`（第一父
+`P`），构造两个临时提交，二者均以 `M` 为父：
+
+- ours：当前累积回退树；
+- theirs：`P^{tree}`。
+
+因此 `git merge-tree --write-tree ours theirs` 的三方合并基恰好是 `M`，等价于
+反向应用 `P..M` 相对第一父引入的改动。所选 `M` 按 release 第一父链从新到旧
+依次处理；全部干净后才执行一次 `commit-tree <tree> -p <seen_release_sha>`，
+再用 release ref 的旧值 CAS 推进。任一步冲突立即返回，不创建分支引用、不推进
+release。
 
 ---
 
@@ -170,47 +231,58 @@ POST /ci/report T1 C1 ok  -> CAS main: M0 -> C1 成功
   进程内 2s 守护轮询（间隔可用 `MQ_WATCH_INTERVAL` 调整/置 0 关闭）。
 - Dockerfile + docker-compose（单进程单 worker、healthcheck、状态命名卷、
   空目录自动播种样例仓库、safe.directory 处理绑定挂载 UID 差异）。
-- 样例仓库生成脚本、`.http` 请求集、纯标准库可运行的 CI 模拟脚本。
+- release 回退 API 与配套样例分支、`requests/rollback.http`、
+  `scripts/demo_rollback.py`；回退全程 plumbing，不使用原工作区/索引。
+- 样例仓库生成脚本、`.http` 请求集、纯标准库可运行的 CI / rollback 模拟脚本。
 
 ## 验过什么
 
-在本环境实际执行（系统 Python 无 fastapi，故在 `/tmp/mqvenv` 安装依赖；
-Docker CLI / daemon 在本环境不存在，**容器路径未能实际启动**）：
+本次交付前在 Linux + git 2.39.5 环境实际执行（系统 Python 缺少依赖/venv，
+故把 fastapi、httpx 等安装到临时目录 `/tmp/mq-deps`，通过
+`PYTHONPATH=/tmp/mq-deps` 运行；未改动系统 Python）：
 
-1. `tests/selftest.py`：**11 个场景、110 个断言全部通过**，覆盖：
-   - 干净双项入队、候选基线/双父结构、次项提前报绿 → 队首报绿后一次迁移中两项合入，
-     main 恰好等于原次项候选，且 E2 只有一次候选尝试（证明无重测）；
-   - 队首 CI 失败 → E1 退回、E2 旧候选作废、基于现行 main 发新编号重建，
-     旧回报 `409 stale_candidate`，新候选报绿后落地且 A 的内容不在 main；
-   - 外部推进造成队首冲突 → 队首 `rejected_conflict`，次项基于新 main 重建落地；
-   - 次项冲突先 `waiting_head`：队首失败后回到旧 main 干净合并并落地；
-     队首通过后重试仍冲突 → `rejected_conflict`，main 只含队首改动；
-   - 外部推进使两个候选全部重建，以及 `stale_candidate / sha_mismatch /
-     unknown_test_id` 三种配对校验；
-   - 容量 2、非法 SHA、重复入队、已合入提交；
-   - 重启后状态恢复 + 跨重启采用提前报绿的结果；停机期间外部推进 →
-     重启即重建，旧编号回报被拒；
-   - CAS 原语：基线过期时 `update-ref` 失败且 main 不变；
-   - 仓库目录缺失时 `/health` 为 degraded、`/enqueue` 返回 `repo_not_ready`；
-   - 次项提前**报红**的两条分支：队首通过 → 采用红结果退回次项；
-     队首失败 → 红结果一并作废、重建后可重新报绿落地。
-2. 用真实 `uvicorn`（非 TestClient）起服务，跑通 `scripts/demo_ci.py`
-   的 happy + rebuild 两套演示；用 `git log --graph` 核对了真实合并拓扑。
-3. 实测后台 watcher：入队后从仓库外部移动 main，**未发任何请求**，
-   约 1s 后日志出现 `main moved externally ... rebuilding`，
-   CI 编号从 `T0006` 自动换成基于新 main 的 `T0007`。
-4. `bash -n` 校验 shell 脚本、`py_compile` 校验全部 Python、
-   YAML 解析校验 `docker-compose.yml` 结构。
+1. `tests/selftest.py`：**16 个场景、165 个断言全部通过**。原有 11 个场景 /
+   110 个断言继续通过；新增 T12–T16 覆盖：
+   - 只回退 E0001：release 新提交的父恰为所见 SHA，A 消失、B 保留，
+     `main` ref/树、`.git/index` 字节和 `git status` 均不变；回退后仍可入队、
+     报 CI、落 main；
+   - 批量 `[1,2]` 按 `E0002 -> E0001` 的落地逆序处理，整批只有一个父为所见
+     SHA 的提交，两个独立改动均移除，最终树等于基线树；
+   - 故意构造的 BAD + follow-up 链：只撤 BAD 返回 `409 rollback_conflict` 和
+     `src/rollback_conflict.txt`，release/main/index 不变；改撤两项时逆序干净
+     成功并只生成一个提交；
+   - release 指向旧版本 / 已移动 / 短 SHA / 未知编号 / 未合入在队项的拒绝路径，
+     以及 `release_changed.current_release_sha` 新版 SHA；
+   - 用线程门控卡住 rollback 的 plumbing 计算，验证它不长期持有队列锁：
+     期间仍可入队、CI 报绿并推进 main；随后 release CAS 仍按原所见 SHA 成功，
+     且不会覆盖并发的 main 落地。
+2. 重新生成真实 `sample-repo`，用真实 `uvicorn`（非 TestClient）启动服务，
+   成功跑通：
+   - `scripts/demo_rollback.py`：选择性回退、冲突不推进、双项逆序成功、
+     旧 SHA 返回 `release_changed`；
+   - `scripts/demo_ci.py`：原有 happy + rebuild 流程无回归。
+   并用 `git log --first-parent --graph`、`git cat-file -e <sha>:<path>`
+   核对了真实提交拓扑和文件去留。
+3. `python3 -m py_compile app/*.py scripts/demo_rollback.py tests/selftest.py`、
+   `bash -n` 校验 shell 脚本、PyYAML 解析 `docker-compose.yml` 均通过。
+4. 基线 README 记录的后台 watcher 手工实测未在本次回退改动中重复；watcher
+   代码未修改，原有自测全部通过。
 
 ## 还缺什么 / 已知限制
 
-- **Docker 镜像构建与 `docker compose up` 未在本环境实跑**（没有 docker CLI/daemon）；
-  已做 Dockerfile/compose/YAML/脚本静态校验，容器内启动命令等价于已实测的
-  uvicorn 命令，但首次构建仍建议在有 Docker 的机器上验证一次。
+- **Docker 镜像构建与 `docker compose up` 未在当前交付环境实跑**：该环境没有
+  `docker` CLI / daemon（也没有 podman）。已验证 Compose YAML 可解析、
+  Dockerfile/compose 配置包含 `MQ_RELEASE_BRANCH=release`，并用同一镜像内的
+  Python 3.11 + uvicorn 依赖路径在宿主机等价跑通；首次在有 Docker 的机器上
+  仍建议按上面的 Compose 命令实测一次。
+- release 回退记录不额外写入队列 JSON；审计信息保存在 release 回退提交消息
+  （`Seen-Release-SHA` / `Rollback-Entries` / `Rollback-Landed-SHAs`）和 Git
+  历史中。API 没有单独的回退历史查询接口。
 - 没有鉴权 / 多租户 / HTTPS；默认信任能访问端口的调用方（CI 回报也不验签），
   面向本机或内网演示。生产化需要加 token 或 mTLS。
-- 只跟踪 `MQ_BASE_BRANCH`（默认 main）；没有远程 push / PR 集成，
-  「合入」即更新本地 ref。需要推远端时应在 CAS 成功后自行 `git push`
+- 队列合入跟踪 `MQ_BASE_BRANCH`（默认 main），回退推进
+  `MQ_RELEASE_BRANCH`（默认 release）；没有远程 push / PR 集成，
+  「合入 / 回退」即更新本地 ref。需要推远端时应在 CAS 成功后自行 `git push`
   （注意 push 也可能被远端拒绝，需要类似的失败重建处理）。
 - 状态持久化是单文件 JSON + 进程内锁，设计前提就是需求要求的**单进程**；
   不能多 worker / 多副本共享。

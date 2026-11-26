@@ -19,6 +19,8 @@ class Settings(BaseModel):
     state_path: Path
     #: Branch into which accepted candidates are landed.
     base_branch: str = "main"
+    #: Branch deployed online and advanced by rollback commits.
+    release_branch: str = "release"
     #: Maximum number of active queue entries (head + at most one follower).
     max_entries: int = 2
     #: Background polling interval for external ``main`` movement. 0 disables.
@@ -46,6 +48,7 @@ def load_settings() -> Settings:
         repo_path=Path(repo_raw).expanduser().resolve(),
         state_path=state_path,
         base_branch=os.environ.get("MQ_BASE_BRANCH", "main"),
+        release_branch=os.environ.get("MQ_RELEASE_BRANCH", "release"),
         max_entries=int(os.environ.get("MQ_MAX_ENTRIES", "2")),
         watch_interval=float(os.environ.get("MQ_WATCH_INTERVAL", "2")),
         history_limit=int(os.environ.get("MQ_HISTORY_LIMIT", "100")),

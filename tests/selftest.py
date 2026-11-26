@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from pathlib import Path
 
@@ -741,6 +742,324 @@ def test_early_follower_failure_adoption() -> None:
         check(repo2.exists_at("main", "src/b.js"), "B present")
 
 
+# --------------------------------------------------------------------------- #
+# Scenario 12: selective release rollback via plumbing
+# --------------------------------------------------------------------------- #
+
+
+def index_fingerprint(repo: Repo) -> bytes:
+    index = repo.root / ".git" / "index"
+    return index.read_bytes() if index.exists() else b""
+
+
+def land_two_clean_entries(client, sha_a: str, sha_b: str) -> str:
+    client.post("/enqueue", json={"sha": sha_a})
+    client.post("/enqueue", json={"sha": sha_b})
+    tasks = tasks_by_pos(client)
+    if 2 in tasks:
+        report(client, tasks[2], "success")
+    report(client, tasks[1], "success")
+    return tasks[1]["base_sha"]
+
+
+def test_selective_release_rollback() -> None:
+    section("T12 release rollback removes only selected entry; main/index untouched")
+    d, repo = make_stack("mq-t12-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+
+    client, _, _ = make_client(d)
+    with client:
+        land_two_clean_entries(client, sha_a, sha_b)
+        main_sha = repo.sha("main")
+        repo.run("update-ref", "refs/heads/release", main_sha)
+        index_before = index_fingerprint(repo)
+        status_before = repo.run("status", "--porcelain").stdout
+
+        r = client.post(
+            "/rollback",
+            json={"release_sha": main_sha, "entry_ids": [1]},
+        )
+        check(r.status_code == 200, "numeric queue seq accepted by /rollback")
+        body = r.json()
+        new_sha = body["new_release_sha"]
+        check(body["entry_ids"] == ["E0001"], "resolved selected E0001")
+        check(body["parent_sha"] == main_sha,
+              "rollback commit's parent is exactly the seen release SHA")
+        check(repo.sha("release") == new_sha, "release advanced to rollback SHA")
+        check(repo.sha("main") == main_sha, "main ref did not move")
+        check(repo.parents(new_sha) == [main_sha],
+              "exactly one ordinary rollback commit, parented to seen release")
+        check(not repo.exists_at(new_sha, "src/a.js"),
+              "selected A change removed from release")
+        check(repo.exists_at(new_sha, "src/b.js"),
+              "unselected B change retained in release")
+        check(repo.exists_at(main_sha, "src/a.js")
+              and repo.exists_at(main_sha, "src/b.js"),
+              "main tree still contains both original changes")
+        check(index_fingerprint(repo) == index_before,
+              "repository index file untouched")
+        check(repo.run("status", "--porcelain").stdout == status_before,
+              "original worktree status untouched")
+
+        chain = repo.run("rev-list", "--first-parent", new_sha).stdout.split()
+        check(chain[:2] == [new_sha, main_sha],
+              "rollback commit sits on release first-parent chain")
+
+        # Queue operation after rollback still works and lands on main.
+        sha_c = repo.branch_commit("feature-c", {"src/c.js": "C\n"})
+        r = client.post("/enqueue", json={"sha": sha_c})
+        check(r.status_code == 201, "enqueue still accepted after rollback")
+        task = client.get("/ci/tasks").json()["tasks"][0]
+        r = report(client, task, "success")
+        check(r.status_code == 200, "CI report/landing still works after rollback")
+        check(repo.sha("main") == task["candidate_sha"],
+              "queue continues landing on main")
+        check(repo.sha("release") == new_sha,
+              "release is not moved by ordinary queue landing")
+
+
+# --------------------------------------------------------------------------- #
+# Scenario 13: batch rollback order and one commit
+# --------------------------------------------------------------------------- #
+
+
+def test_batch_release_rollback_reverse_order() -> None:
+    section("T13 batch rollback uses reverse landing order and one commit")
+    d, repo = make_stack("mq-t13-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+
+    client, _, _ = make_client(d)
+    with client:
+        land_two_clean_entries(client, sha_a, sha_b)
+        release_sha = repo.sha("main")
+        repo.run("update-ref", "refs/heads/release", release_sha)
+
+        # Request in forward order and use the numeric-seq synonym.  The engine
+        # must reverse it to newest-landed-first (E0002 then E0001).
+        r = client.post(
+            "/releases/rollback",
+            json={
+                "seen_sha": release_sha,
+                "entry_seqs": [1, 2],
+            },
+        )
+        check(r.status_code == 200, "batch rollback endpoint accepted aliases")
+        body = r.json()
+        check(body["entry_ids"] == ["E0002", "E0001"],
+              "selected entries returned in reverse landing order")
+        check([s["entry_id"] for s in body["steps"]] == ["E0002", "E0001"],
+              "reverse steps recorded")
+        new_sha = body["new_release_sha"]
+        check(repo.parents(new_sha) == [release_sha],
+              "whole batch created exactly one commit with seen SHA as parent")
+        check(not repo.exists_at(new_sha, "src/a.js"), "A removed")
+        check(not repo.exists_at(new_sha, "src/b.js"), "B removed")
+        base_tree = repo.sha(f"{release_sha}^1^1^{{tree}}")
+        check(repo.sha(f"{new_sha}^{{tree}}") == base_tree,
+              "tree after removing both independent merges equals base tree")
+        check(repo.sha("release") == new_sha, "release CAS advanced")
+
+
+# --------------------------------------------------------------------------- #
+# Scenario 14: rollback conflict reports files and does not advance release
+# --------------------------------------------------------------------------- #
+
+
+def test_release_rollback_conflict_does_not_advance() -> None:
+    section("T14 rollback conflict returns files and leaves release/main/index")
+    d, repo = make_stack("mq-t14-")
+    sha_bad = repo.branch_commit(
+        "feature-rb-bad", {"src/rb_shared.txt": "one\nBAD\nthree\n"}
+    )
+
+    # Follow-up is based on BAD and changes the same line.
+    repo.run("checkout", "-q", "-B", "feature-rb-followup", sha_bad)
+    repo.write("src/rb_shared.txt", "one\nFOLLOWUP\nthree\n")
+    sha_follow = repo.add_commit("follow-up change")
+    repo.run("checkout", "-q", "main")
+
+    client, _, _ = make_client(d)
+    with client:
+        land_two_clean_entries(client, sha_bad, sha_follow)
+        release_sha = repo.sha("main")
+        repo.run("update-ref", "refs/heads/release", release_sha)
+        index_before = index_fingerprint(repo)
+
+        # Keeping the newer follow-up while reverting BAD makes the reverse
+        # three-way merge conflict.
+        r = client.post(
+            "/rollback",
+            json={"release_sha": release_sha, "entry_ids": ["E0001"]},
+        )
+        check(r.status_code == 409, "conflicting rollback -> 409")
+        detail = r.json()["detail"]
+        check(detail["code"] == "rollback_conflict",
+              "error code rollback_conflict")
+        check("src/rb_shared.txt" in detail["conflict_files"],
+              "conflict file returned")
+        check(detail["failed_entry_id"] == "E0001", "failed entry identified")
+        check(repo.sha("release") == release_sha,
+              "release ref unchanged after conflict")
+        check(repo.sha("main") == release_sha, "main ref unchanged")
+        check(index_fingerprint(repo) == index_before,
+              "index untouched after conflict")
+
+        # Selecting both lands in reverse order and resolves the semantic
+        # conflict by also undoing the follow-up; this is a fresh one-commit
+        # calculation, not a continuation of a partial rollback.
+        r = client.post(
+            "/rollback",
+            json={"release_sha": release_sha, "entry_ids": ["E0001", "E0002"]},
+        )
+        check(r.status_code == 200, "reverting both in reverse order is clean")
+        new_sha = r.json()["new_release_sha"]
+        check(repo.sha("release") == new_sha, "release advanced after clean batch")
+        check(not repo.exists_at(new_sha, "src/rb_shared.txt"),
+              "both the added line/file changes are gone")
+        check(repo.parents(new_sha) == [release_sha],
+              "successful retry still creates one parented commit")
+
+
+# --------------------------------------------------------------------------- #
+# Scenario 15: changed release SHA and release eligibility validation
+# --------------------------------------------------------------------------- #
+
+
+def test_release_rollback_stale_and_validation() -> None:
+    section("T15 stale release prompts retry; merge/first-parent eligibility")
+    d, repo = make_stack("mq-t15-")
+    base_sha = repo.sha("main")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+
+    client, _, _ = make_client(d)
+    with client:
+        land_two_clean_entries(client, sha_a, sha_b)
+        landed_tip = repo.sha("main")
+
+        # Release currently points at the pre-merge base: E0001's landed merge
+        # is not on this version's first-parent chain.
+        repo.run("update-ref", "refs/heads/release", base_sha)
+        r = client.post(
+            "/rollback",
+            json={"release_sha": base_sha, "entry_ids": ["E0001"]},
+        )
+        check(r.status_code == 409, "landed SHA absent from release -> 409")
+        check(r.json()["detail"]["code"] == "entry_not_in_release",
+              "code entry_not_in_release")
+        check(repo.sha("release") == base_sha, "release unchanged")
+
+        # Point release at the seen landed tip, then move it before rollback.
+        repo.run("update-ref", "refs/heads/release", landed_tip)
+        moved = repo.external_commit("src/release-only.txt", "release-only\n")
+        repo.run("update-ref", "refs/heads/release", moved)
+        r = client.post(
+            "/rollback",
+            json={"release_sha": landed_tip, "entry_ids": ["E0001"]},
+        )
+        check(r.status_code == 409, "changed release -> 409")
+        detail = r.json()["detail"]
+        check(detail["code"] == "release_changed", "code release_changed")
+        check(detail["current_release_sha"] == moved,
+              "new release SHA returned for retry")
+        check(repo.sha("release") == moved, "branch left at newer SHA")
+
+        r = client.post(
+            "/rollback",
+            json={"release_sha": landed_tip[:12], "entry_ids": ["E0001"]},
+        )
+        check(r.status_code == 422
+              and r.json()["detail"]["code"] == "invalid_release_sha",
+              "abbreviated release SHA rejected")
+
+        r = client.post(
+            "/rollback",
+            json={"release_sha": moved, "entry_ids": ["E9999"]},
+        )
+        check(r.status_code == 404
+              and r.json()["detail"]["code"] == "unknown_entry",
+              "unknown queue number -> 404")
+
+        # A currently active entry is not eligible even if release equals main.
+        sha_c = repo.branch_commit("feature-c", {"src/c.js": "C\n"})
+        r = client.post("/enqueue", json={"sha": sha_c})
+        check(r.status_code == 201, "enqueue active C")
+        repo.run("update-ref", "refs/heads/release", repo.sha("main"))
+        r = client.post(
+            "/rollback",
+            json={"release_sha": repo.sha("main"), "entry_ids": ["E0003"]},
+        )
+        check(r.status_code == 409
+              and r.json()["detail"]["code"] == "entry_not_merged",
+              "active entry rejected as not merged")
+
+
+# --------------------------------------------------------------------------- #
+# Scenario 16: queue enqueue/CI can proceed while rollback is calculated
+# --------------------------------------------------------------------------- #
+
+
+def test_rollback_calculation_does_not_block_queue() -> None:
+    section("T16 enqueue/CI proceed while rollback plumbing is in progress")
+    d, repo = make_stack("mq-t16-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+    client, queue, _ = make_client(d)
+
+    land_two_clean_entries(client, sha_a, sha_b)
+    seen_sha = repo.sha("main")
+    repo.run("update-ref", "refs/heads/release", seen_sha)
+
+    original_merge_tree = queue.git.merge_tree
+    entered = threading.Event()
+    allow_rollback_finish = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def gated_merge_tree(*args, **kwargs):
+        if threading.current_thread().name != "rollback-test-worker":
+            return original_merge_tree(*args, **kwargs)
+        result = original_merge_tree(*args, **kwargs)
+        entered.set()
+        if not allow_rollback_finish.wait(timeout=10):
+            raise RuntimeError("timed out waiting for rollback test gate")
+        return result
+
+    queue.git.merge_tree = gated_merge_tree
+
+    def run_rollback() -> None:
+        try:
+            outcome["response"] = queue.rollback_release(seen_sha, ["E0001"])
+        except Exception as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_rollback, name="rollback-test-worker")
+    worker.start()
+    check(entered.wait(timeout=10), "rollback reached plumbing without queue lock")
+
+    sha_c = repo.branch_commit("feature-c", {"src/c.js": "C\n"})
+    r = client.post("/enqueue", json={"sha": sha_c})
+    check(r.status_code == 201, "enqueue is accepted during rollback calculation")
+    task = client.get("/ci/tasks").json()["tasks"][0]
+    r = report(client, task, "success")
+    check(r.status_code == 200, "CI report and main landing proceed during rollback")
+    intermediate_main = repo.sha("main")
+    check(intermediate_main == task["candidate_sha"], "queue landed new main")
+
+    allow_rollback_finish.set()
+    worker.join(timeout=15)
+    check(not worker.is_alive(), "rollback finished after gate released")
+    check("error" not in outcome, f"rollback succeeded: {outcome.get('error')}")
+    response = outcome["response"]
+    check(isinstance(response, dict), "rollback returned response dict")
+    if isinstance(response, dict):
+        check(repo.sha("release") == response["new_release_sha"],
+              "release CAS still succeeded from the seen SHA")
+        check(repo.sha("main") == intermediate_main and intermediate_main != seen_sha,
+              "rollback did not move or revert the concurrent main landing")
+
+
 def main() -> int:
     tests = [
         test_happy_path_early_follower_pass,
@@ -754,6 +1073,11 @@ def main() -> int:
         test_cas_baseline_primitive,
         test_missing_repo_health,
         test_early_follower_failure_adoption,
+        test_selective_release_rollback,
+        test_batch_release_rollback_reverse_order,
+        test_release_rollback_conflict_does_not_advance,
+        test_release_rollback_stale_and_validation,
+        test_rollback_calculation_does_not_block_queue,
     ]
     for test in tests:
         try:

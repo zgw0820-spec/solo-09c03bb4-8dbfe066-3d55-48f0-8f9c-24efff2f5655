@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CandidateState(str, Enum):
@@ -121,3 +121,117 @@ class ReportRequest(BaseModel):
     candidate_sha: str = Field(min_length=1)
     result: Literal["success", "failure"]
     note: str | None = None
+
+
+def _first_present(data: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = data.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (str, list, tuple, set, dict)) and len(value) == 0:
+            continue
+        return value
+    return None
+
+
+def _flatten_item_refs(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        if isinstance(value, str) and "," in value:
+            return [part.strip() for part in value.split(",") if part.strip()]
+        return [value]
+    if isinstance(value, dict):
+        for key in ("entry_id", "id", "seq", "entry_seq", "number", "entry_number"):
+            if value.get(key) is not None:
+                return _flatten_item_refs(value[key])
+        return []
+    if isinstance(value, (list, tuple, set)):
+        refs: list[Any] = []
+        for item in value:
+            refs.extend(_flatten_item_refs(item))
+        return refs
+    return [value]
+
+
+class RollbackRequest(BaseModel):
+    """Request to remove selected queue entries from a seen release SHA.
+
+    The canonical fields are ``release_sha`` and ``entry_ids``.  The validator
+    also accepts the natural synonyms used by callers that identify items by
+    their numeric queue sequence.
+    """
+
+    release_sha: str = Field(min_length=1)
+    entry_ids: list[str | int] = Field(min_length=1)
+    release_branch: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+
+        normalized = dict(data)
+        release = _first_present(
+            normalized,
+            (
+                "release_sha",
+                "seen_release_sha",
+                "seen_release",
+                "seen_sha",
+                "release_commit",
+                "release_commit_sha",
+                "version_sha",
+                "base_sha",
+                "parent_sha",
+                "release",
+                "sha",
+            ),
+        )
+        if isinstance(release, dict):
+            release = _first_present(
+                release, ("sha", "release_sha", "commit_sha", "id")
+            )
+        if release is not None:
+            normalized["release_sha"] = str(release).strip()
+
+        branch = _first_present(
+            normalized, ("release_branch", "branch", "release_ref")
+        )
+        if branch is not None:
+            normalized["release_branch"] = str(branch).strip()
+
+        raw_items = _first_present(
+            normalized,
+            (
+                "entry_ids",
+                "entry_refs",
+                "queue_item_ids",
+                "queue_entry_ids",
+                "queue_ids",
+                "item_ids",
+                "rollback_ids",
+                "entry_seqs",
+                "queue_seqs",
+                "item_seqs",
+                "entry_numbers",
+                "queue_numbers",
+                "sequence_numbers",
+                "seqs",
+                "numbers",
+                "ids",
+                "refs",
+                "queue_items",
+                "items",
+                "entries",
+                "entry_id",
+                "entry_seq",
+                "seq",
+                "id",
+            ),
+        )
+        refs = _flatten_item_refs(raw_items)
+        if refs:
+            normalized["entry_ids"] = refs
+        return normalized

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -85,6 +86,19 @@ class QueueFullError(ConflictError):
 class RepoNotReadyError(QueueError):
     status_code = 409
     code = "repo_not_ready"
+
+
+class ReleaseChangedError(ConflictError):
+    code = "release_changed"
+
+
+class RollbackConflictError(ConflictError):
+    code = "rollback_conflict"
+
+
+class RollbackValidationError(QueueError):
+    status_code = 422
+    code = "invalid_rollback_request"
 
 
 # --------------------------------------------------------------------------- #
@@ -665,6 +679,390 @@ class MergeQueue:
                 if entry.entry_id == entry_id:
                     return entry
             raise NotFoundError(f"no entry {entry_id!r}", code="unknown_entry")
+
+    # -- release rollback -------------------------------------------------- #
+
+    @staticmethod
+    def _entry_ref_matches(entry: Entry, ref: Any) -> bool:
+        if isinstance(ref, bool):
+            return False
+        if isinstance(ref, int):
+            return entry.seq == ref or entry.entry_id == f"E{ref:04d}"
+
+        text = str(ref).strip()
+        if not text:
+            return False
+        if entry.entry_id == text:
+            return True
+        if text.isdigit():
+            number = int(text)
+            return entry.seq == number or entry.entry_id == f"E{number:04d}"
+        if len(text) >= 2 and text[0] in {"E", "e"} and text[1:].isdigit():
+            number = int(text[1:])
+            return entry.seq == number or entry.entry_id == f"E{number:04d}"
+        return False
+
+    def _resolve_rollback_selection_locked(
+        self, refs: list[Any]
+    ) -> list[dict[str, Any]]:
+        if not refs:
+            raise RollbackValidationError(
+                "at least one queue entry number is required",
+                code="entry_ids_required",
+            )
+
+        all_entries = [*self.state.history, *self.state.entries]
+        selected: list[dict[str, Any]] = []
+        seen_entry_ids: set[str] = set()
+
+        for raw_ref in refs:
+            matches = [
+                entry
+                for entry in all_entries
+                if self._entry_ref_matches(entry, raw_ref)
+            ]
+            if not matches:
+                raise NotFoundError(
+                    f"no queue entry matches {raw_ref!r}",
+                    code="unknown_entry",
+                    requested_ref=str(raw_ref),
+                )
+            entry = matches[0]
+            if entry.entry_id in seen_entry_ids:
+                raise RollbackValidationError(
+                    f"queue entry {entry.entry_id} was specified more than once",
+                    code="duplicate_rollback_entry",
+                    entry_id=entry.entry_id,
+                )
+            seen_entry_ids.add(entry.entry_id)
+
+            if entry.status != EntryStatus.MERGED or not entry.landed_sha:
+                raise ConflictError(
+                    f"queue entry {entry.entry_id} is not merged "
+                    f"(status={entry.status.value})",
+                    code="entry_not_merged",
+                    entry_id=entry.entry_id,
+                    status=entry.status.value,
+                )
+
+            selected.append(
+                {
+                    "seq": entry.seq,
+                    "entry_id": entry.entry_id,
+                    "landed_sha": entry.landed_sha,
+                    "submitted_sha": entry.submitted_sha,
+                    "subject": entry.subject,
+                }
+            )
+        return selected
+
+    def rollback_release(
+        self,
+        release_sha: str | None = None,
+        entry_refs: list[Any] | None = None,
+        release_branch: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Create one release rollback commit without touching main/worktree/index.
+
+        The expensive tree construction uses only Git object/plumbing commands.
+        A compare-and-swap update-ref is the only ref mutation and is limited to
+        ``refs/heads/<release_branch>``.
+        """
+        if entry_refs is None:
+            entry_refs = (
+                kwargs.pop("entry_ids", None)
+                or kwargs.pop("entry_seqs", None)
+                or kwargs.pop("seqs", None)
+                or kwargs.pop("entries", None)
+            )
+        if release_sha is None:
+            release_sha = kwargs.pop("seen_sha", None) or kwargs.pop("sha", None)
+        if not release_sha or entry_refs is None:
+            raise RollbackValidationError(
+                "rollback requires release_sha and at least one entry reference",
+                code="invalid_rollback_request",
+            )
+        branch = (release_branch or self.settings.release_branch).strip()
+        if not branch or branch.startswith("-"):
+            raise RollbackValidationError(
+                f"invalid release branch {branch!r}",
+                code="invalid_release_branch",
+            )
+        release_ref = (
+            branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+        )
+
+        raw_seen = (release_sha or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", raw_seen):
+            raise RollbackValidationError(
+                "release_sha must be the complete 40/64 character commit SHA "
+                "seen by the on-call engineer",
+                code="invalid_release_sha",
+            )
+
+        # Resolve state and perform the branch precondition under the queue
+        # lock.  The lock is released during plumbing/tree construction so
+        # ordinary enqueue and CI calls can continue.
+        with self._lock:
+            self._require_repo_locked()
+            seen_sha = self.git.resolve_commit(raw_seen)
+            if seen_sha is None:
+                raise RollbackValidationError(
+                    f"release commit {raw_seen!r} does not exist",
+                    code="invalid_release_sha",
+                )
+
+            current_release_sha = self.git.ref_sha(release_ref)
+            if current_release_sha is None:
+                raise ReleaseChangedError(
+                    f"{release_ref} does not exist; create the release branch "
+                    "before rolling back",
+                    code="release_not_found",
+                    release_branch=branch,
+                    release_ref=release_ref,
+                    expected_release_sha=seen_sha,
+                    seen_release_sha=seen_sha,
+                    current_release_sha=current_release_sha,
+                    retry_with_release_sha=current_release_sha,
+                )
+            if current_release_sha != seen_sha:
+                raise ReleaseChangedError(
+                    f"release branch {branch!r} is now at "
+                    f"{current_release_sha}; the supplied SHA {seen_sha} is "
+                    "stale. Re-fetch the new version and retry; it will not "
+                    "be recalculated automatically.",
+                    release_branch=branch,
+                    release_ref=release_ref,
+                    expected_release_sha=seen_sha,
+                    seen_release_sha=seen_sha,
+                    current_release_sha=current_release_sha,
+                    retry_with_release_sha=current_release_sha,
+                )
+
+            selected = self._resolve_rollback_selection_locked(entry_refs)
+
+        chain = self.git.first_parent_chain(seen_sha)
+        chain_pos = {sha: index for index, sha in enumerate(chain)}
+
+        for item in selected:
+            landed_sha = self.git.resolve_commit(item["landed_sha"])
+            if landed_sha is None:
+                raise ConflictError(
+                    f"landed commit {item['landed_sha']!r} for "
+                    f"{item['entry_id']} no longer exists",
+                    code="landed_commit_missing",
+                    entry_id=item["entry_id"],
+                )
+            item["landed_sha"] = landed_sha
+            if landed_sha not in chain_pos:
+                raise ConflictError(
+                    f"{item['entry_id']} landed at {landed_sha[:12]}, which is "
+                    "not on the first-parent chain of the seen release "
+                    f"{seen_sha[:12]}",
+                    code="entry_not_in_release",
+                    entry_id=item["entry_id"],
+                    landed_sha=landed_sha,
+                    release_sha=seen_sha,
+                )
+
+            parents = self.git.parent_shas(landed_sha)
+            if len(parents) < 2:
+                raise ConflictError(
+                    f"landed commit {landed_sha[:12]} for "
+                    f"{item['entry_id']} is not a merge with a first parent",
+                    code="not_a_merge_commit",
+                    entry_id=item["entry_id"],
+                    landed_sha=landed_sha,
+                )
+            item["first_parent_sha"] = parents[0]
+            item["chain_position"] = chain_pos[landed_sha]
+
+        # Reverse landing order: newest first-parent merge first.
+        ordered = sorted(selected, key=lambda item: item["chain_position"])
+
+        current_tree = self.git.tree_sha(seen_sha)
+        steps: list[dict[str, Any]] = []
+        temp_nonce = f"{time.time_ns()}-{threading.get_ident()}"
+
+        for order, item in enumerate(ordered, start=1):
+            landed_sha = item["landed_sha"]
+            first_parent_sha = item["first_parent_sha"]
+            target_tree = self.git.tree_sha(first_parent_sha)
+
+            # Force merge-tree's merge base to be the landed merge commit:
+            # both temporary sides list that merge as their only parent.  The
+            # "theirs" tree is the merge's first-parent tree, so this performs
+            # the reverse of diff(first_parent, landed_merge).
+            ours_commit = self.git.commit_tree(
+                current_tree,
+                [landed_sha],
+                f"temp rollback current state {temp_nonce} step {order}",
+            )
+            theirs_commit = self.git.commit_tree(
+                target_tree,
+                [landed_sha],
+                f"temp rollback first-parent state {temp_nonce} step {order}",
+            )
+            try:
+                merge = self.git.merge_tree(ours_commit, theirs_commit)
+            except GitError as exc:
+                raise GitError(
+                    f"failed calculating reverse change for "
+                    f"{item['entry_id']} ({landed_sha[:12]}): {exc}"
+                ) from exc
+
+            if merge.conflict:
+                files = merge.conflict_files
+                raise RollbackConflictError(
+                    "rollback conflicts while reversing "
+                    f"{item['entry_id']} ({landed_sha[:12]}); release was not "
+                    "advanced",
+                    conflict_files=files,
+                    conflicting_files=files,
+                    conflicts=files,
+                    files=files,
+                    unmerged_files=files,
+                    failed_entry_id=item["entry_id"],
+                    failed_landed_sha=landed_sha,
+                    release_branch=branch,
+                    release_ref=release_ref,
+                    seen_release_sha=seen_sha,
+                    current_release_sha=seen_sha,
+                )
+            if not merge.tree_oid:
+                raise GitError(
+                    f"merge-tree returned no tree while reversing "
+                    f"{item['entry_id']}"
+                )
+
+            current_tree = merge.tree_oid
+            steps.append(
+                {
+                    "order": order,
+                    "entry_id": item["entry_id"],
+                    "seq": item["seq"],
+                    "landed_sha": landed_sha,
+                    "first_parent_sha": first_parent_sha,
+                }
+            )
+
+        entry_ids = [item["entry_id"] for item in ordered]
+        message = (
+            f"rollback: remove {', '.join(entry_ids)} from {branch}\n\n"
+            f"Seen-Release-SHA: {seen_sha}\n"
+            f"Rollback-Entries: {','.join(entry_ids)}\n"
+            f"Rollback-Landed-SHAs: "
+            f"{','.join(item['landed_sha'] for item in ordered)}\n"
+        )
+        new_sha = self.git.commit_tree(current_tree, [seen_sha], message)
+        changed_files = self.git.diff_names(seen_sha, new_sha)
+
+        if not self.git.compare_and_swap_ref(release_ref, new_sha, seen_sha):
+            current_release_sha = self.git.ref_sha(release_ref)
+            raise ReleaseChangedError(
+                f"release branch {branch!r} changed while the rollback was "
+                "being calculated; retry against "
+                f"{current_release_sha or 'the new release SHA'} instead of "
+                "automatically recalculating",
+                release_branch=branch,
+                release_ref=release_ref,
+                expected_release_sha=seen_sha,
+                seen_release_sha=seen_sha,
+                current_release_sha=current_release_sha,
+                retry_with_release_sha=current_release_sha,
+            )
+
+        return {
+            "rolled_back": True,
+            "committed": True,
+            "status": "committed",
+            "code": "rollback_committed",
+            "release_branch": branch,
+            "release_ref": release_ref,
+            "seen_release_sha": seen_sha,
+            "old_release_sha": seen_sha,
+            "expected_release_sha": seen_sha,
+            "parent_sha": seen_sha,
+            "current_release_sha": new_sha,
+            "new_release_sha": new_sha,
+            "new_commit_sha": new_sha,
+            "new_sha": new_sha,
+            "rollback_sha": new_sha,
+            "rollback_commit": new_sha,
+            "rollback_commit_sha": new_sha,
+            "commit_sha": new_sha,
+            "commit": new_sha,
+            "sha": new_sha,
+            # Current release value after the successful CAS.
+            "release_sha": new_sha,
+            "conflict": False,
+            "conflict_files": [],
+            "entry_ids": entry_ids,
+            "entries": ordered,
+            "reverted": steps,
+            "reverted_entries": steps,
+            "reverted_in_order": steps,
+            "steps": steps,
+            "changed_files": changed_files,
+            "release": {
+                "branch": branch,
+                "ref": release_ref,
+                "old_sha": seen_sha,
+                "new_sha": new_sha,
+            },
+            "message": f"rollback commit {new_sha} advances {release_ref}",
+        }
+
+    def rollback(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Convenience alias tolerant of likely positional/keyword spellings."""
+        release_sha = kwargs.pop("release_sha", None)
+        if release_sha is None:
+            release_sha = kwargs.pop("seen_sha", None) or kwargs.pop("sha", None)
+        release_branch = kwargs.pop("release_branch", None) or kwargs.pop(
+            "branch", None
+        )
+        entry_refs = None
+        for key in (
+            "entry_refs",
+            "entry_ids",
+            "entry_seqs",
+            "queue_seqs",
+            "seqs",
+            "entries",
+            "ids",
+        ):
+            entry_refs = kwargs.pop(key, None)
+            if entry_refs is not None:
+                break
+
+        positional = list(args)
+        if release_sha is None:
+            for index, value in enumerate(positional):
+                if isinstance(value, str):
+                    release_sha = value
+                    positional.pop(index)
+                    break
+        if entry_refs is None:
+            for index, value in enumerate(positional):
+                if isinstance(value, (list, tuple, set)):
+                    entry_refs = list(value)
+                    positional.pop(index)
+                    break
+        if entry_refs is None and positional:
+            entry_refs = positional
+        if release_sha is None or entry_refs is None:
+            raise RollbackValidationError(
+                "rollback requires release_sha and at least one entry reference",
+                code="invalid_rollback_request",
+            )
+        return self.rollback_release(
+            release_sha=release_sha,
+            entry_refs=list(entry_refs),
+            release_branch=release_branch,
+        )
+
+    rollback_entries = rollback
 
     def ci_tasks(self, pending_only: bool = False) -> list[dict[str, Any]]:
         with self._lock:

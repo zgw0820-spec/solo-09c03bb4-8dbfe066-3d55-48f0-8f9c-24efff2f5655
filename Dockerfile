@@ -21,6 +21,7 @@ RUN chmod +x /usr/local/bin/entrypoint.sh scripts/create_sample_repo.sh \
 ENV MQ_REPO_PATH=/data/repo \
     MQ_STATE_PATH=/data/state/queue-state.json \
     MQ_BASE_BRANCH=main \
+    MQ_RELEASE_BRANCH=release \
     MQ_MAX_ENTRIES=2 \
     MQ_WATCH_INTERVAL=2 \
     MQ_SYNC_WORKTREE=1 \

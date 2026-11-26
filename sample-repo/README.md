@@ -8,3 +8,6 @@ Branches:
 - feature-shared-a / feature-shared-b : conflict with each other on src/shared.txt
 - feature-readme  : edits the title line; use together with an external main edit
 - feature-extra-c : third clean commit for the queue-full demonstration
+- feature-rollback-one / feature-rollback-two : independent rollback targets
+- feature-rollback-bad + feature-rollback-followup : chain used to force a
+  rollback conflict when only the older "bad" item is removed

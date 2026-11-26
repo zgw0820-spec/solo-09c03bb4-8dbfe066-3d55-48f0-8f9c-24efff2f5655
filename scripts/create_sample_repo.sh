@@ -8,11 +8,20 @@ set -euo pipefail
 
 TARGET="${1:-./sample-repo}"
 
-if [[ -d "$TARGET" && -n "$(ls -A "$TARGET" 2>/dev/null || true)" ]]; then
-  echo ">> removing existing $TARGET"
-  rm -rf "$TARGET"
+# Clear the directory contents but never remove TARGET itself.  In Compose this
+# path is the bind-mount root; rmdir(2) on that mount point can fail EBUSY even
+# though all contents were deleted.
+if [[ -e "$TARGET" && ! -d "$TARGET" ]]; then
+  rm -f -- "$TARGET"
 fi
-mkdir -p "$TARGET"
+if [[ -d "$TARGET" ]]; then
+  if [[ -n "$(ls -A "$TARGET" 2>/dev/null || true)" ]]; then
+    echo ">> clearing existing contents of $TARGET"
+    find "$TARGET" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  fi
+else
+  mkdir -p "$TARGET"
+fi
 # Resolve to an absolute path so later `cd` inside subshells stays obvious.
 TARGET="$(cd "$TARGET" && pwd)"
 cd "$TARGET"
@@ -34,6 +43,9 @@ Branches:
 - feature-shared-a / feature-shared-b : conflict with each other on src/shared.txt
 - feature-readme  : edits the title line; use together with an external main edit
 - feature-extra-c : third clean commit for the queue-full demonstration
+- feature-rollback-one / feature-rollback-two : independent rollback targets
+- feature-rollback-bad + feature-rollback-followup : chain used to force a
+  rollback conflict when only the older "bad" item is removed
 EOF
 
 cat > src/shared.txt <<'EOF'
@@ -101,8 +113,38 @@ rm -f README.title.tmp README.body.tmp
 git commit -q -am "docs: tweak README title on feature branch"
 SHA_README="$(git rev-parse HEAD)"
 
-# Leave the working checkout on main, clean.
+# Independent rollback demonstration features.
+make_branch feature-rollback-one main src/rollback_one.js \
+  'export const rollbackOne = "remove-me-only";' \
+  "feat: add rollback demo one"
+SHA_ROLLBACK_ONE="$(git rev-parse HEAD)"
+
+make_branch feature-rollback-two main src/rollback_two.js \
+  'export const rollbackTwo = "keep-me";' \
+  "feat: add rollback demo two"
+SHA_ROLLBACK_TWO="$(git rev-parse HEAD)"
+
+# Older BAD change plus a follow-up that rewrites the same line.  Both can land
+# through the queue because the follow-up is based on BAD; reverting only BAD
+# while retaining the follow-up deliberately conflicts.
 git checkout -q main
+git checkout -q -B feature-rollback-bad
+printf 'one\nBAD-LINE\nthree\n' > src/rollback_conflict.txt
+git add src/rollback_conflict.txt
+git commit -q -m "fix: add rollback conflict line BAD"
+SHA_ROLLBACK_BAD="$(git rev-parse HEAD)"
+
+git checkout -q -B feature-rollback-followup
+printf 'one\nFOLLOWUP-LINE\nthree\n' > src/rollback_conflict.txt
+git add src/rollback_conflict.txt
+git commit -q -m "fix: follow up on rollback conflict line"
+SHA_ROLLBACK_FOLLOWUP="$(git rev-parse HEAD)"
+
+# Leave the working checkout on main, clean, and provide the release branch
+# used by POST /rollback.  After queue entries land on main, fast-forward or
+# force-reset this disposable sample branch to the release candidate SHA.
+git checkout -q main
+git branch -f release main
 
 cat > QUEUE_SHAS.txt <<EOF
 base/main:       ${BASE_SHA}
@@ -112,6 +154,11 @@ feature-extra-c: ${SHA_EXTRA_C}
 feature-shared-a:${SHA_SHARED_A}
 feature-shared-b:${SHA_SHARED_B}
 feature-readme:  ${SHA_README}
+rollback-one:    ${SHA_ROLLBACK_ONE}
+rollback-two:    ${SHA_ROLLBACK_TWO}
+rollback-bad:    ${SHA_ROLLBACK_BAD}
+rollback-follow: ${SHA_ROLLBACK_FOLLOWUP}
+release:         $(git rev-parse refs/heads/release)
 EOF
 
 echo ">> sample repository ready at $TARGET"

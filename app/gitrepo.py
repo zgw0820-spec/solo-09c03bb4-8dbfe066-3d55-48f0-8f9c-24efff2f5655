@@ -108,6 +108,39 @@ class GitRepo:
         sha = proc.stdout.strip()
         return sha or None
 
+    def ref_sha(self, ref: str) -> str | None:
+        """Resolve a full ref name or branch name to a commit SHA."""
+        refname = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+        proc = self._run(["rev-parse", "--verify", "-q", refname], check=False)
+        sha = proc.stdout.strip()
+        return sha or None
+
+    def parent_shas(self, sha: str) -> list[str]:
+        proc = self._run(
+            ["rev-list", "--parents", "-n", "1", sha], check=False
+        )
+        if proc.returncode != 0:
+            return []
+        parts = proc.stdout.strip().split()
+        return parts[1:] if parts else []
+
+    def tree_sha(self, commit_sha: str) -> str:
+        return self._run(["rev-parse", f"{commit_sha}^{{tree}}"]).stdout.strip()
+
+    def first_parent_chain(self, sha: str) -> list[str]:
+        proc = self._run(["rev-list", "--first-parent", sha], check=False)
+        if proc.returncode != 0:
+            return []
+        return proc.stdout.split()
+
+    def diff_names(self, old_sha: str, new_sha: str) -> list[str]:
+        proc = self._run(
+            ["diff", "--name-only", old_sha, new_sha], check=False
+        )
+        if proc.returncode != 0:
+            return []
+        return [line for line in proc.stdout.splitlines() if line]
+
     def resolve_commit(self, sha: str) -> str | None:
         """Resolve arbitrary user input to a full commit SHA. None if invalid."""
         if not sha or sha.startswith("-"):
@@ -168,32 +201,32 @@ class GitRepo:
             f"({proc.returncode}): {proc.stderr.strip() or stdout.strip()}"
         )
 
+    def commit_tree(
+        self, tree_oid: str, parents: list[str], message: str
+    ) -> str:
+        args = ["commit-tree", tree_oid]
+        for parent in parents:
+            args.extend(["-p", parent])
+        args.extend(["-m", message])
+        return self._run(args).stdout.strip()
+
     def commit_merge(
         self, tree_oid: str, base_sha: str, incoming_sha: str, message: str
     ) -> str:
-        proc = self._run(
-            [
-                "commit-tree",
-                tree_oid,
-                "-p",
-                base_sha,
-                "-p",
-                incoming_sha,
-                "-m",
-                message,
-            ]
-        )
-        return proc.stdout.strip()
+        return self.commit_tree(tree_oid, [base_sha, incoming_sha], message)
 
-    def compare_and_swap_main(self, new_sha: str, expected_old_sha: str) -> bool:
-        """Advance main to new_sha only if it still points at expected_old_sha."""
+    def compare_and_swap_ref(
+        self, ref_name: str, new_sha: str, expected_old_sha: str
+    ) -> bool:
+        """Advance an arbitrary ref only if it still equals expected_old_sha."""
         proc = self._run(
-            [
-                "update-ref",
-                f"refs/heads/{self.base_branch}",
-                new_sha,
-                expected_old_sha,
-            ],
+            ["update-ref", ref_name, new_sha, expected_old_sha],
             check=False,
         )
         return proc.returncode == 0
+
+    def compare_and_swap_main(self, new_sha: str, expected_old_sha: str) -> bool:
+        """Advance main to new_sha only if it still points at expected_old_sha."""
+        return self.compare_and_swap_ref(
+            f"refs/heads/{self.base_branch}", new_sha, expected_old_sha
+        )

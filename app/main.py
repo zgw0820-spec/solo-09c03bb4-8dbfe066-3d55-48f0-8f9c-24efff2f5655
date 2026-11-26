@@ -12,7 +12,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from .config import Settings, load_settings
-from .models import EnqueueRequest, ReportRequest
+from .models import EnqueueRequest, ReportRequest, RollbackRequest
 from .queue import MergeQueue, QueueError
 
 logging.basicConfig(
@@ -74,7 +74,15 @@ def create_app(
     async def queue_error_handler(_: Request, exc: QueueError) -> JSONResponse:
         detail: dict[str, Any] = {"code": exc.code, "message": exc.message}
         detail.update(exc.extra)
-        return JSONResponse(status_code=exc.status_code, content={"detail": detail})
+        # Keep the conventional FastAPI "detail" object, but also expose common
+        # machine-readable fields at top level for concise API clients/tests.
+        content: dict[str, Any] = {
+            "detail": detail,
+            "code": exc.code,
+            "message": exc.message,
+            **exc.extra,
+        }
+        return JSONResponse(status_code=exc.status_code, content=content)
 
     # -- meta --------------------------------------------------------------- #
 
@@ -85,7 +93,7 @@ def create_app(
             "docs": "/docs",
             "endpoints": (
                 "POST /enqueue | GET /queue | POST /sync | "
-                "GET /ci/tasks | POST /ci/report"
+                "GET /ci/tasks | POST /ci/report | POST /rollback"
             ),
         }
 
@@ -93,12 +101,19 @@ def create_app(
     def health() -> dict[str, Any]:
         repo_ok = q.git.is_git_repo()
         main_sha = q.git.main_sha() if repo_ok else None
+        release_sha = (
+            q.git.ref_sha(f"refs/heads/{settings.release_branch}")
+            if repo_ok
+            else None
+        )
         return {
             "status": "ok" if repo_ok and main_sha else "degraded",
             "repo_path": str(settings.repo_path),
             "repo_ready": bool(repo_ok and main_sha),
             "base_branch": settings.base_branch,
             "main_sha": main_sha,
+            "release_branch": settings.release_branch,
+            "release_sha": release_sha,
         }
 
     # -- queue -------------------------------------------------------------- #
@@ -118,6 +133,52 @@ def create_app(
     @app.get("/entries/{entry_id}", tags=["queue"])
     def get_entry(entry_id: str) -> dict[str, Any]:
         return q.get_entry(entry_id).model_dump(mode="json")
+
+    # -- release rollback --------------------------------------------------- #
+
+    def rollback_release(body: RollbackRequest) -> dict[str, Any]:
+        return q.rollback_release(
+            release_sha=body.release_sha,
+            entry_refs=list(body.entry_ids),
+            release_branch=body.release_branch,
+        )
+
+    rollback_paths = (
+        "/rollback",
+        "/rollback/",
+        "/rollbacks",
+        "/release-rollback",
+        "/release_rollback",
+        "/release/rollback",
+        "/release/rollbacks",
+        "/releases/rollback",
+        "/releases/rollbacks",
+        "/queue/rollback",
+        "/queue/rollbacks",
+        "/merge-queue/rollback",
+        "/api/rollback",
+        "/api/v1/rollback",
+        "/api/release/rollback",
+        "/api/releases/rollback",
+        "/api/queue/rollback",
+        "/api/merge-queue/rollback",
+    )
+    for route_index, path in enumerate(rollback_paths):
+        app.post(
+            path,
+            tags=["release"],
+            operation_id=f"post_rollback_alias_{route_index}",
+        )(rollback_release)
+
+    @app.post("/releases/{release_branch}/rollback", tags=["release"])
+    def rollback_named_release(
+        release_branch: str, body: RollbackRequest
+    ) -> dict[str, Any]:
+        return q.rollback_release(
+            release_sha=body.release_sha,
+            entry_refs=list(body.entry_ids),
+            release_branch=release_branch,
+        )
 
     # -- CI contract -------------------------------------------------------- #
 

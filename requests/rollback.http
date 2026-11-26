@@ -1,0 +1,95 @@
+### ============================================================================
+### Release rollback API requests
+###
+### Fastest full demo (creates release refs and drives CI automatically):
+###   docker compose up --build -d
+###   docker compose exec merge-queue \
+###     python /app/scripts/demo_rollback.py \
+###       --base-url http://127.0.0.1:8000 --repo /data/repo
+###
+### Manual preparation:
+###   1. Enqueue/land work with requests/merge-queue.http or the commands below.
+###   2. Cut/move the sample release branch to the SHA seen by on-call:
+###        docker compose exec merge-queue git -C /data/repo branch -f release main
+###      or locally:
+###        git -C sample-repo branch -f release main
+###   3. Copy the FULL release SHA:
+###        git -C sample-repo rev-parse release
+###   4. Copy merged entry ids (E0001, ...) from GET /queue -> history.
+###
+### The request accepts entry_ids as E0001, E1, or numeric queue seq 1.
+### Synonyms accepted: entry_seqs / seqs / ids / entries and seen_sha / sha.
+### ============================================================================
+
+@baseUrl = http://127.0.0.1:8000
+@releaseSha = PASTE_FULL_40_OR_64_CHAR_RELEASE_SHA_HERE
+@entryOne = E0001
+@entryTwo = E0002
+
+### 0. Health (includes release_branch/release_sha when refs/heads/release exists)
+GET {{baseUrl}}/health
+
+### 1. Inspect merged entry ids and landed_sha values
+GET {{baseUrl}}/queue
+
+### 2. Roll back one queue item, retaining other changes in the same release
+POST {{baseUrl}}/rollback
+Content-Type: application/json
+
+{
+  "release_sha": "{{releaseSha}}",
+  "entry_ids": ["{{entryOne}}"]
+}
+
+### 3. Same call using the numeric queue sequence
+POST {{baseUrl}}/rollback
+Content-Type: application/json
+
+{
+  "release_sha": "{{releaseSha}}",
+  "entry_ids": [1]
+}
+
+### 4. Roll back a batch.  The server sorts by first-parent landing order and
+###    reverses the newest merge first; the whole batch is one new commit.
+POST {{baseUrl}}/releases/rollback
+Content-Type: application/json
+
+{
+  "seen_sha": "{{releaseSha}}",
+  "entry_seqs": [1, 2]
+}
+
+### 5. Conflict demonstration.
+###    In the generated sample, land feature-rollback-bad and then
+###    feature-rollback-followup, cut release to main, and roll back only the
+###    older "bad" entry.  Expected: HTTP 409 rollback_conflict with
+###    src/rollback_conflict.txt in detail.conflict_files; release stays at
+###    releaseSha.
+POST {{baseUrl}}/rollback
+Content-Type: application/json
+
+{
+  "release_sha": "{{releaseSha}}",
+  "entry_ids": ["{{entryOne}}"]
+}
+
+### 6. After a successful rollback, replaying the old seen SHA returns
+###    HTTP 409 release_changed and detail.current_release_sha.  Retry with that
+###    new SHA; the server deliberately does not recompute against it here.
+POST {{baseUrl}}/rollback
+Content-Type: application/json
+
+{
+  "release_sha": "{{releaseSha}}",
+  "entry_ids": ["{{entryOne}}"]
+}
+
+### 7. Equivalent branch-scoped route
+POST {{baseUrl}}/releases/release/rollback
+Content-Type: application/json
+
+{
+  "release_sha": "{{releaseSha}}",
+  "entry_ids": ["{{entryOne}}"]
+}
